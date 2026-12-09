@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -17,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/wodby/wodby-cli/internal/parallel"
 	"github.com/wodby/wodby-cli/pkg/cicache"
 	"github.com/wodby/wodby-cli/pkg/docker"
 	"github.com/wodby/wodby-cli/pkg/types"
@@ -38,6 +40,7 @@ type options struct {
 	cacheFrom       []string
 	cacheTo         []string
 	allowUnmanaged  bool
+	parallel        int
 }
 
 // Where the Dockerfile used for a service build came from. The first two are
@@ -133,180 +136,29 @@ var Cmd = &cobra.Command{
 			}
 		}
 
-		dockerClient := docker.NewClient()
-		var dockerfile string
-		var tag string
-		var dockerfileSource string
-
-		for _, appServiceBuildConfig := range appServiceBuildConfigs {
-			buildArgs := make(map[string]string)
-			var redactValues []string
-			// A service can narrow the build to a subdirectory of the context, so
-			// the flags give the roots and the service gives the path within them.
-			buildArgs["COPY_FROM"] = joinCopyPath(opts.from, appServiceBuildConfig.CopySubdir)
-			buildArgs["WODBY_BASE_IMAGE"] = appServiceBuildConfig.Image
-			buildFiles := newBuildFiles(context, appServiceBuildConfig.Name, opts.dockerfile)
-			cacheFrom, cacheTo, err := resolveCacheOptions(config, appServiceBuildConfig.Name, opts)
-			if err != nil {
-				return errors.WithStack(err)
-			}
-
-			for _, buildArg := range opts.buildArgs {
-				name, value, err := parseBuildArg(buildArg)
-				if err != nil {
-					return errors.WithStack(err)
-				}
-				buildArgs[name] = value
-			}
-			for _, envName := range opts.buildArgEnvVars {
-				value, ok := os.LookupEnv(envName)
-				if !ok {
-					return errors.Errorf("environment variable %s is not set", envName)
-				}
-				buildArgs[envName] = value
-			}
-
-			if opts.dockerfile != "" {
-				dockerfileSource = dockerfileSourceFlag
-				fmt.Println("Using specified Dockerfile")
-				d, err := os.ReadFile(buildFiles.dockerfilePath)
-				if err != nil {
-					return errors.WithStack(err)
-				}
-				dockerfile = string(d)
-				if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
-					return errors.WithStack(err)
-				}
-			} else if fileExists(buildFiles.dockerfilePath) {
-				dockerfileSource = dockerfileSourceContext
-				fmt.Printf("Using Dockerfile from context: %s\n", buildFiles.dockerfilePath)
-				d, err := os.ReadFile(buildFiles.dockerfilePath)
-				if err != nil {
-					return errors.WithStack(err)
-				}
-				dockerfile = string(d)
-				if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
-					return errors.WithStack(err)
-				}
-			} else {
-				if appServiceBuildConfig.Dockerfile != nil {
-					dockerfileSource = dockerfileSourceService
-					fmt.Println("Dockerfile provided by app service")
-					dockerfile = *appServiceBuildConfig.Dockerfile
-					if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
-						return errors.WithStack(err)
-					}
-				} else {
-					dockerfileSource = dockerfileSourceDefault
-					fmt.Println("No Dockerfile provided by app service, using the default")
-					buildArgs["COPY_TO"] = joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir)
-					// Replace default image user in dockerfile template.
-					defaultUser, err := dockerClient.GetImageDefaultUser(appServiceBuildConfig.Image)
-					if err != nil {
-						return errors.WithStack(err)
-					}
-					t, err := template.New("Dockerfile").Parse(DefaultDockerfileTpl)
-					if err != nil {
-						return errors.WithStack(err)
-					}
-					data := struct{ DefaultUserOwnership string }{DefaultUserOwnership: docker.ChownSpec(defaultUser)}
-					var tpl bytes.Buffer
-					if err := t.Execute(&tpl, data); err != nil {
-						return errors.WithStack(err)
-					}
-					dockerfile = tpl.String()
-				}
-			}
-
-			var dockerignore string
-			if appServiceBuildConfig.Dockerignore != nil {
-				fmt.Println(".dockerignore provided by app service")
-				dockerignore = *appServiceBuildConfig.Dockerignore
-			} else {
-				fmt.Println("No .dockerignore provided by app service, using default")
-				dockerignore = DefaultDockerignore
-			}
-
-			var cleanUpDockerfile bool
-			if !fileExists(buildFiles.dockerfilePath) {
-				cleanUpDockerfile = true
-				fmt.Printf("Creating temporary Dockerfile: %s\n", buildFiles.dockerfilePath)
-				err = os.WriteFile(buildFiles.dockerfilePath, []byte(dockerfile), 0600)
-				if err != nil {
-					_ = os.Remove(buildFiles.dockerfilePath)
-					return errors.WithStack(err)
-				}
-			}
-			cleanUpDockerignore, err := ensureTemporaryDockerignore(buildFiles, dockerignore)
-			if err != nil {
-				if cleanUpDockerfile {
-					_ = os.Remove(buildFiles.dockerfilePath)
-				}
-				return errors.WithStack(err)
-			}
-
-			tag = appBuildImageTag(config, appServiceBuildConfig.Name)
-			err = dockerClient.Build(docker.BuildConfig{
-				Dockerfile:   buildFiles.dockerfilePath,
-				Tags:         []string{tag},
-				Context:      context,
-				BuildArgs:    buildArgs,
-				CacheFrom:    cacheFrom,
-				CacheTo:      cacheTo,
-				Load:         true,
-				RedactValues: redactValues,
-			})
-			buildErr := err
-			unmanaged := false
-			// Recorded so a later investigation can tell which Dockerfile produced
-			// the image and whether it changed between builds. Only an
-			// author-provided path is meaningful; a Wodby-provided Dockerfile is
-			// written to a temporary file whose name carries no information.
-			var reportedDockerfilePath string
-			if authoredDockerfile(dockerfileSource) {
-				reportedDockerfilePath = buildFiles.dockerfilePath
-			}
-			dockerfileHash := dockerfileContentHash(dockerfile)
-			if buildErr == nil && authoredDockerfile(dockerfileSource) {
-				derived, err := imageDerivedFrom(dockerClient, appServiceBuildConfig.Image, tag)
-				if err != nil {
-					buildErr = err
-				} else if !derived {
-					if !opts.allowUnmanaged {
-						buildErr = unmanagedImageError(buildFiles.dockerfilePath, appServiceBuildConfig.Image)
-					} else {
-						unmanaged = true
-						fmt.Printf(
-							"WARNING: %s is not built FROM %s. Wodby will stop tracking service image versions for %s.\n",
-							buildFiles.dockerfilePath, appServiceBuildConfig.Image, appServiceBuildConfig.Name,
-						)
-					}
-				}
-			}
-			if buildErr == nil {
-				config.BuiltServices = append(config.BuiltServices, types.BuiltService{
-					Name:           appServiceBuildConfig.Name,
-					Image:          tag,
-					Unmanaged:      unmanaged,
-					DockerfilePath: reportedDockerfilePath,
-					DockerfileHash: dockerfileHash,
-				})
-			}
-
-			cleanUpDockerignoreErr := cleanUpDockerignore()
-			if cleanUpDockerfile {
-				fmt.Println("Cleaning up dockerfile")
-				if err := os.Remove(buildFiles.dockerfilePath); err != nil && buildErr == nil && cleanUpDockerignoreErr == nil {
-					return errors.WithStack(err)
-				}
-			}
-			if buildErr != nil {
-				return errors.WithStack(buildErr)
-			}
-			if cleanUpDockerignoreErr != nil {
-				return errors.WithStack(cleanUpDockerignoreErr)
-			}
+		names := make([]string, len(appServiceBuildConfigs))
+		for i, appServiceBuildConfig := range appServiceBuildConfigs {
+			names[i] = appServiceBuildConfig.Name
 		}
+		limit := buildLimit(opts.parallel, len(appServiceBuildConfigs), opts.dockerfile)
+		if limit > 1 {
+			logger.Infof("Building %d services, up to %d at a time", len(names), limit)
+		}
+
+		built := make([]types.BuiltService, len(appServiceBuildConfigs))
+		err = parallel.Run(names, limit, os.Stdout, os.Stderr, func(i int, stdout io.Writer, stderr io.Writer) error {
+			service, err := buildService(config, context, appServiceBuildConfigs[i], docker.NewClient().WithOutput(stdout, stderr), stdout)
+			if err != nil {
+				return err
+			}
+			built[i] = service
+			return nil
+		})
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		// Keep the services in build order, whichever finished first.
+		config.BuiltServices = append(config.BuiltServices, built...)
 
 		content, err := json.MarshalIndent(config, "", "    ")
 		if err != nil {
@@ -319,6 +171,199 @@ var Cmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+// buildLimit is how many services may build at once. With --dockerfile every
+// service shares one Dockerfile and one temporary .dockerignore, which
+// concurrent builds would overwrite, so those builds run one at a time.
+func buildLimit(requested int, services int, dockerfileOverride string) int {
+	if dockerfileOverride != "" {
+		return 1
+	}
+
+	return parallel.Limit(requested, services)
+}
+
+// buildService builds one service's image and reports what was built. It writes
+// its progress to out, and dockerClient carries the matching output writers, so
+// several services can build at the same time without mixing their logs.
+func buildService(config *types.Config, context string, appServiceBuildConfig *types.AppServiceBuildConfig, dockerClient *docker.Client, out io.Writer) (types.BuiltService, error) {
+	serviceLogger := log.New()
+	serviceLogger.SetOutput(out)
+	serviceLogger.SetLevel(log.GetLevel())
+	serviceLogger.SetFormatter(log.StandardLogger().Formatter)
+	logger := serviceLogger.WithField("stage", "build")
+
+	var dockerfile string
+	var dockerfileSource string
+
+	buildArgs := make(map[string]string)
+	var redactValues []string
+	// A service can narrow the build to a subdirectory of the context, so
+	// the flags give the roots and the service gives the path within them.
+	buildArgs["COPY_FROM"] = joinCopyPath(opts.from, appServiceBuildConfig.CopySubdir)
+	buildArgs["WODBY_BASE_IMAGE"] = appServiceBuildConfig.Image
+	buildFiles := newBuildFiles(context, appServiceBuildConfig.Name, opts.dockerfile)
+	cacheFrom, cacheTo, err := resolveCacheOptions(config, appServiceBuildConfig.Name, opts)
+	if err != nil {
+		return types.BuiltService{}, errors.WithStack(err)
+	}
+
+	for _, buildArg := range opts.buildArgs {
+		name, value, err := parseBuildArg(buildArg)
+		if err != nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+		buildArgs[name] = value
+	}
+	for _, envName := range opts.buildArgEnvVars {
+		value, ok := os.LookupEnv(envName)
+		if !ok {
+			return types.BuiltService{}, errors.Errorf("environment variable %s is not set", envName)
+		}
+		buildArgs[envName] = value
+	}
+
+	if opts.dockerfile != "" {
+		dockerfileSource = dockerfileSourceFlag
+		fmt.Fprintln(out, "Using specified Dockerfile")
+		d, err := os.ReadFile(buildFiles.dockerfilePath)
+		if err != nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+		dockerfile = string(d)
+		if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+	} else if fileExists(buildFiles.dockerfilePath) {
+		dockerfileSource = dockerfileSourceContext
+		fmt.Fprintf(out, "Using Dockerfile from context: %s\n", buildFiles.dockerfilePath)
+		d, err := os.ReadFile(buildFiles.dockerfilePath)
+		if err != nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+		dockerfile = string(d)
+		if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+	} else {
+		if appServiceBuildConfig.Dockerfile != nil {
+			dockerfileSource = dockerfileSourceService
+			fmt.Fprintln(out, "Dockerfile provided by app service")
+			dockerfile = *appServiceBuildConfig.Dockerfile
+			if err := addDockerfileBuildArgs(buildArgs, dockerfile, appServiceBuildConfig, joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir), logger, &redactValues); err != nil {
+				return types.BuiltService{}, errors.WithStack(err)
+			}
+		} else {
+			dockerfileSource = dockerfileSourceDefault
+			fmt.Fprintln(out, "No Dockerfile provided by app service, using the default")
+			buildArgs["COPY_TO"] = joinCopyPath(opts.to, appServiceBuildConfig.CopySubdir)
+			// Replace default image user in dockerfile template.
+			defaultUser, err := dockerClient.GetImageDefaultUser(appServiceBuildConfig.Image)
+			if err != nil {
+				return types.BuiltService{}, errors.WithStack(err)
+			}
+			t, err := template.New("Dockerfile").Parse(DefaultDockerfileTpl)
+			if err != nil {
+				return types.BuiltService{}, errors.WithStack(err)
+			}
+			data := struct{ DefaultUserOwnership string }{DefaultUserOwnership: docker.ChownSpec(defaultUser)}
+			var tpl bytes.Buffer
+			if err := t.Execute(&tpl, data); err != nil {
+				return types.BuiltService{}, errors.WithStack(err)
+			}
+			dockerfile = tpl.String()
+		}
+	}
+
+	var dockerignore string
+	if appServiceBuildConfig.Dockerignore != nil {
+		fmt.Fprintln(out, ".dockerignore provided by app service")
+		dockerignore = *appServiceBuildConfig.Dockerignore
+	} else {
+		fmt.Fprintln(out, "No .dockerignore provided by app service, using default")
+		dockerignore = DefaultDockerignore
+	}
+
+	var cleanUpDockerfile bool
+	if !fileExists(buildFiles.dockerfilePath) {
+		cleanUpDockerfile = true
+		fmt.Fprintf(out, "Creating temporary Dockerfile: %s\n", buildFiles.dockerfilePath)
+		err = os.WriteFile(buildFiles.dockerfilePath, []byte(dockerfile), 0600)
+		if err != nil {
+			_ = os.Remove(buildFiles.dockerfilePath)
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+	}
+	cleanUpDockerignore, err := ensureTemporaryDockerignore(buildFiles, dockerignore, out)
+	if err != nil {
+		if cleanUpDockerfile {
+			_ = os.Remove(buildFiles.dockerfilePath)
+		}
+		return types.BuiltService{}, errors.WithStack(err)
+	}
+
+	tag := appBuildImageTag(config, appServiceBuildConfig.Name)
+	err = dockerClient.Build(docker.BuildConfig{
+		Dockerfile:   buildFiles.dockerfilePath,
+		Tags:         []string{tag},
+		Context:      context,
+		BuildArgs:    buildArgs,
+		CacheFrom:    cacheFrom,
+		CacheTo:      cacheTo,
+		Load:         true,
+		RedactValues: redactValues,
+	})
+	buildErr := err
+	unmanaged := false
+	// Recorded so a later investigation can tell which Dockerfile produced
+	// the image and whether it changed between builds. Only an
+	// author-provided path is meaningful; a Wodby-provided Dockerfile is
+	// written to a temporary file whose name carries no information.
+	var reportedDockerfilePath string
+	if authoredDockerfile(dockerfileSource) {
+		reportedDockerfilePath = buildFiles.dockerfilePath
+	}
+	dockerfileHash := dockerfileContentHash(dockerfile)
+	if buildErr == nil && authoredDockerfile(dockerfileSource) {
+		derived, err := imageDerivedFrom(dockerClient, appServiceBuildConfig.Image, tag)
+		if err != nil {
+			buildErr = err
+		} else if !derived {
+			if !opts.allowUnmanaged {
+				buildErr = unmanagedImageError(buildFiles.dockerfilePath, appServiceBuildConfig.Image)
+			} else {
+				unmanaged = true
+				fmt.Fprintf(out,
+					"WARNING: %s is not built FROM %s. Wodby will stop tracking service image versions for %s.\n",
+					buildFiles.dockerfilePath, appServiceBuildConfig.Image, appServiceBuildConfig.Name,
+				)
+			}
+		}
+	}
+	built := types.BuiltService{
+		Name:           appServiceBuildConfig.Name,
+		Image:          tag,
+		Unmanaged:      unmanaged,
+		DockerfilePath: reportedDockerfilePath,
+		DockerfileHash: dockerfileHash,
+	}
+
+	cleanUpDockerignoreErr := cleanUpDockerignore()
+	if cleanUpDockerfile {
+		fmt.Fprintln(out, "Cleaning up dockerfile")
+		if err := os.Remove(buildFiles.dockerfilePath); err != nil && buildErr == nil && cleanUpDockerignoreErr == nil {
+			return types.BuiltService{}, errors.WithStack(err)
+		}
+	}
+	if buildErr != nil {
+		return types.BuiltService{}, errors.WithStack(buildErr)
+	}
+	if cleanUpDockerignoreErr != nil {
+		return types.BuiltService{}, errors.WithStack(cleanUpDockerignoreErr)
+	}
+
+	return built, nil
 }
 
 // appBuildImageTag keeps the human-facing launch number while including the
@@ -544,7 +589,7 @@ func fileExists(filePath string) bool {
 	return err == nil
 }
 
-func ensureTemporaryDockerignore(files tempBuildFiles, fallback string) (func() error, error) {
+func ensureTemporaryDockerignore(files tempBuildFiles, fallback string, out io.Writer) (func() error, error) {
 	original, err := os.ReadFile(files.dockerignorePath)
 	existed := err == nil
 	if err != nil && !os.IsNotExist(err) {
@@ -570,13 +615,13 @@ func ensureTemporaryDockerignore(files tempBuildFiles, fallback string) (func() 
 		return func() error { return nil }, nil
 	}
 
-	fmt.Printf("Preparing temporary .dockerignore: %s\n", files.dockerignorePath)
+	fmt.Fprintf(out, "Preparing temporary .dockerignore: %s\n", files.dockerignorePath)
 	if err := os.WriteFile(files.dockerignorePath, []byte(content), mode); err != nil {
 		return nil, err
 	}
 
 	return func() error {
-		fmt.Printf("Restoring .dockerignore: %s\n", files.dockerignorePath)
+		fmt.Fprintf(out, "Restoring .dockerignore: %s\n", files.dockerignorePath)
 		if existed {
 			return os.WriteFile(files.dockerignorePath, original, mode)
 		}
@@ -679,4 +724,5 @@ func init() {
 	Cmd.Flags().StringVar(&opts.cacheMode, "cache-mode", "max", "Build cache export mode")
 	Cmd.Flags().StringArrayVar(&opts.cacheFrom, "cache-from", nil, "Additional buildx cache source. Repeatable")
 	Cmd.Flags().StringArrayVar(&opts.cacheTo, "cache-to", nil, "Additional buildx cache destination. Repeatable")
+	Cmd.Flags().IntVar(&opts.parallel, "parallel", 0, "Maximum number of services to build at once. 0 builds up to one service per CPU, 1 builds them one after another")
 }

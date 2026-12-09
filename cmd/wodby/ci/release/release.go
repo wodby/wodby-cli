@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"os"
 	"path"
@@ -15,6 +16,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/wodby/wodby-cli/internal/parallel"
 	"github.com/wodby/wodby-cli/pkg/docker"
 	"github.com/wodby/wodby-cli/pkg/types"
 )
@@ -39,6 +41,7 @@ type options struct {
 	services     []string
 	latestBranch string
 	branchTag    bool
+	parallel     int
 }
 
 var opts options
@@ -95,18 +98,36 @@ var Cmd = &cobra.Command{
 			}
 		}
 
+		extraTags := make([][]string, len(servicesToRelease))
+		names := make([]string, len(servicesToRelease))
+		for i, service := range servicesToRelease {
+			names[i] = service.Name
+			extraTags[i], err = releaseExtraTags(service.Image, config.AppBuild.GitRefType, config.AppBuild.GitRef, opts.latestBranch, opts.branchTag)
+			if err != nil {
+				return errors.WithStack(err)
+			}
+		}
+
+		limit := parallel.Limit(opts.parallel, len(servicesToRelease))
+		if limit > 1 {
+			logger.Infof("Pushing %d services, up to %d at a time", len(names), limit)
+		}
+		err = parallel.Run(names, limit, os.Stdout, os.Stderr, func(i int, stdout io.Writer, stderr io.Writer) error {
+			fmt.Fprintf(stdout, "Pushing image for service %s\n", servicesToRelease[i].Name)
+			return docker.NewClient().WithOutput(stdout, stderr).Push(servicesToRelease[i].Image)
+		})
+		if err != nil {
+			log.Error("[ERROR] Failed to push image. If you're using Wodby Docker Registry make sure you are within registry storage limits.")
+			return errors.WithStack(err)
+		}
+
+		// Extra tags are pushed one service at a time, in order, after all
+		// images are up. Every service's image lives in the same repository, so
+		// the services share these tags, and the last service keeps them, as it
+		// did before services were pushed in parallel.
 		dockerClient := docker.NewClient()
-		for _, service := range servicesToRelease {
-			logger.Infof("Pushing image for service %s", service.Name)
-			extraTags, err := releaseExtraTags(service.Image, config.AppBuild.GitRefType, config.AppBuild.GitRef, opts.latestBranch, opts.branchTag)
-			if err != nil {
-				return errors.WithStack(err)
-			}
-			err = dockerClient.Push(service.Image)
-			if err != nil {
-				return errors.WithStack(err)
-			}
-			for _, extraTag := range extraTags {
+		for i, service := range servicesToRelease {
+			for _, extraTag := range extraTags[i] {
 				err = dockerClient.Tag(service.Image, extraTag)
 				if err != nil {
 					return errors.WithStack(err)
@@ -211,4 +232,5 @@ func dockerTagFromBranch(branch string) (string, error) {
 func init() {
 	Cmd.Flags().StringVarP(&opts.latestBranch, "latest-branch", "l", "master", "Update latest tag when built from this branch")
 	Cmd.Flags().BoolVarP(&opts.branchTag, "branch-tag", "b", false, "Additionally push a safe tag derived from the current git branch name")
+	Cmd.Flags().IntVar(&opts.parallel, "parallel", 0, "Maximum number of service images to push at once. 0 pushes up to one per CPU, 1 pushes them one after another")
 }

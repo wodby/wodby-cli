@@ -14,8 +14,13 @@ import (
 	"github.com/wodby/wodby-cli/pkg/exec"
 )
 
-// Client is docker client representation.
-type Client struct{}
+// Client is docker client representation. Command output goes to the client's
+// writers, so callers running several docker commands at once can keep each
+// command's output apart; a nil writer means the process's own stream.
+type Client struct {
+	stdout io.Writer
+	stderr io.Writer
+}
 
 type RunConfig struct {
 	Image           string
@@ -48,7 +53,7 @@ type BuildConfig struct {
 
 // Login authorizes in the registry.
 func (c *Client) Login(host string, username string, password string) error {
-	return cmdStartVerbose(loginCommand(host, username, password))
+	return c.start(loginCommand(host, username, password), nil)
 }
 
 func loginCommand(host string, username string, password string) *exec.Cmd {
@@ -90,31 +95,31 @@ func (c *Client) Build(config BuildConfig) error {
 
 	args = append(args, "-f", config.Dockerfile, config.Context)
 
-	fmt.Printf("Building:\n docker %s\n", strings.Join(args, " "))
+	fmt.Fprintf(c.out(), "Building:\n docker %s\n", strings.Join(args, " "))
 	cmd := exec.Command("docker", args...)
 
-	return cmdStartVerboseRedacted(cmd, config.RedactValues)
+	return c.start(cmd, config.RedactValues)
 }
 
 func (c *Client) Push(image string) error {
-	fmt.Printf("Pushing:\n docker push %s\n", image)
+	fmt.Fprintf(c.out(), "Pushing:\n docker push %s\n", image)
 	cmd := exec.Command("docker", "push", image)
 
-	return cmdStartVerbose(cmd)
+	return c.start(cmd, nil)
 }
 
 func (c *Client) Pull(image string) error {
-	fmt.Printf("Pulling:\n docker pull %s\n", image)
+	fmt.Fprintf(c.out(), "Pulling:\n docker pull %s\n", image)
 	cmd := exec.Command("docker", "pull", "-q", image)
 
-	return cmdStartVerbose(cmd)
+	return c.start(cmd, nil)
 }
 
 func (c *Client) Tag(image string, tag string) error {
-	fmt.Printf("Tagging:\n docker tag %s %s\n", image, tag)
+	fmt.Fprintf(c.out(), "Tagging:\n docker tag %s %s\n", image, tag)
 	cmd := exec.Command("docker", "tag", image, tag)
 
-	return cmdStartVerbose(cmd)
+	return c.start(cmd, nil)
 }
 
 func (c *Client) GetImageDefaultUser(image string) (string, error) {
@@ -222,12 +227,12 @@ func (c *Client) Run(args []string, config RunConfig) error {
 	}
 	command = append(append(command, config.Image), args...)
 
-	fmt.Printf("Running:\n docker %s\n", strings.Join(command, " "))
+	fmt.Fprintf(c.out(), "Running:\n docker %s\n", strings.Join(command, " "))
 
 	// Show run command progress.
 	cmd := exec.Command("docker", command...)
 
-	return cmdStartVerbose(cmd)
+	return c.start(cmd, nil)
 }
 
 // NewClient creates new docker client.
@@ -235,12 +240,30 @@ func NewClient() *Client {
 	return &Client{}
 }
 
-func cmdStartVerbose(cmd *exec.Cmd) error {
-	return cmdStartVerboseRedacted(cmd, nil)
+// WithOutput returns a client that writes command output to stdout and stderr
+// instead of the process's own streams.
+func (c *Client) WithOutput(stdout io.Writer, stderr io.Writer) *Client {
+	return &Client{stdout: stdout, stderr: stderr}
 }
 
-func cmdStartVerboseRedacted(cmd *exec.Cmd, redactions []string) error {
-	return cmdStartVerboseRedactedTo(cmd, redactions, os.Stdout, os.Stderr)
+func (c *Client) out() io.Writer {
+	if c.stdout == nil {
+		return os.Stdout
+	}
+	return c.stdout
+}
+
+func (c *Client) errOut() io.Writer {
+	if c.stderr == nil {
+		return os.Stderr
+	}
+	return c.stderr
+}
+
+// start runs cmd, streaming its output to the client's writers with the given
+// values masked.
+func (c *Client) start(cmd *exec.Cmd, redactions []string) error {
+	return cmdStartVerboseRedactedTo(cmd, redactions, c.out(), c.errOut())
 }
 
 func cmdStartVerboseRedactedTo(cmd *exec.Cmd, redactions []string, stdoutOutput io.Writer, stderrOutput io.Writer) error {

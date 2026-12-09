@@ -1,9 +1,11 @@
 package build
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -80,7 +82,7 @@ func TestEnsureTemporaryDockerignore(t *testing.T) {
 	context := t.TempDir()
 	files := newBuildFiles(context, "php", "")
 
-	cleanup, err := ensureTemporaryDockerignore(files, ".git")
+	cleanup, err := ensureTemporaryDockerignore(files, ".git", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +109,7 @@ func TestEnsureTemporaryDockerignoreRestoresExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cleanup, err := ensureTemporaryDockerignore(files, ".git")
+	cleanup, err := ensureTemporaryDockerignore(files, ".git", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,5 +492,21 @@ func TestJoinCopyPath(t *testing.T) {
 				t.Fatalf("joinCopyPath(%q, %q) = %q, want %q", tc.root, tc.subdir, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildLimit(t *testing.T) {
+	if got := buildLimit(0, 2, ""); got != 2 && runtime.NumCPU() >= 2 {
+		t.Fatalf("automatic limit for two services = %d, want 2", got)
+	}
+	if got := buildLimit(4, 3, ""); got != 3 {
+		t.Fatalf("limit capped by services = %d, want 3", got)
+	}
+	if got := buildLimit(1, 3, ""); got != 1 {
+		t.Fatalf("serial limit = %d, want 1", got)
+	}
+	// Services share the --dockerfile and its temporary .dockerignore.
+	if got := buildLimit(4, 3, "Dockerfile"); got != 1 {
+		t.Fatalf("limit with --dockerfile = %d, want 1", got)
 	}
 }
